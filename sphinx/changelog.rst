@@ -383,4 +383,7 @@ Version 1.5.1
    - Fix async inserts with large BLOB parameters #147
    - Faster DECFLOAT decoding with a DPD lookup table- #149
    - Read service output in chunks instead of one line per round trip- #150
+   - asyncio: re-execute a prepared SELECT, fix cur.prep()- #151
+   - Tests for arrays with prepared statements- #152
+
 
