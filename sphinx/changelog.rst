@@ -385,5 +385,7 @@ Version 1.5.1
    - Read service output in chunks instead of one line per round trip- #150
    - asyncio: re-execute a prepared SELECT, fix cur.prep()- #151
    - Tests for arrays with prepared statements- #152
-
+   - fix "string right truncation" fetching CHARACTER SET NONE columns
+     over a multi-byte connection charset (e.g. the default UTF8) with
+     Firebird 6
 
