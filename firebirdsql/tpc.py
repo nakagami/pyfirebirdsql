@@ -76,8 +76,14 @@ class Xid(tuple):
         self.transaction_id = transaction_id
         return self
 
-    def __getnewargs__(self) -> tuple[Any, ...]:    # copy and pickle
-        return tuple(self)
+    def __copy__(self) -> 'Xid':
+        return type(self)._make(*self, self.transaction_id)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'Xid':
+        return self.__copy__()
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        return type(self)._make, (*self, self.transaction_id)
 
     @property
     def format_id(self) -> int:

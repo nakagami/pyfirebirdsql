@@ -487,6 +487,10 @@ class AsyncTransaction(Transaction):
         self._trans_handle: int | None = None
         self._autocommit = is_autocommit
         self._isolation_level = isolation_level
+        self._is_active = False
+        self.is_dirty = False
+        self._tpc_xid = None
+        self._tpc_prepared = False
 
     async def _begin(self) -> None:
         tpb = self.transaction_parameter_block[self._isolation_level if self._isolation_level is not None else self.connection.isolation_level]
@@ -495,6 +499,7 @@ class AsyncTransaction(Transaction):
         self.connection._op_transaction(tpb)
         (h, oid, buf) = await self.connection._async_op_response()
         self._trans_handle = None if h < 0 else h
+        self._is_active = self._trans_handle is not None
         DEBUG_OUTPUT(
             "AsyncTransaction::_begin()", self._trans_handle, self.connection.db_handle)
         self.is_dirty = False
@@ -502,6 +507,8 @@ class AsyncTransaction(Transaction):
     async def begin(self) -> None:
         DEBUG_OUTPUT("AsyncTransaction::begin()")
         self._check_not_tpc("begin")
+        if self._is_active:
+            raise ProgrammingError("begin() must be called outside of a transaction: commit or roll back first")
         await self._begin()
 
     async def savepoint(self, name: str) -> None:
@@ -518,7 +525,7 @@ class AsyncTransaction(Transaction):
         self._check_not_tpc("commit")
         if self._trans_handle is None:
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         if retaining:
             self.connection._op_commit_retaining(self._trans_handle)
@@ -527,6 +534,7 @@ class AsyncTransaction(Transaction):
             self.connection._op_commit(self._trans_handle)
             (h, oid, buf) = await self.connection._async_op_response()
             self._trans_handle = None
+        self._is_active = bool(retaining)
         self.is_dirty = False
 
     async def rollback(self, retaining: bool = False, savepoint: str | None = None) -> None:
@@ -544,7 +552,7 @@ class AsyncTransaction(Transaction):
                 self._trans_handle, query='ROLLBACK TO '+savepoint)
             (h, oid, buf) = await self.connection._async_op_response()
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         if retaining:
             self.connection._op_rollback_retaining(self._trans_handle)
@@ -553,6 +561,7 @@ class AsyncTransaction(Transaction):
             self.connection._op_rollback(self._trans_handle)
             (h, oid, buf) = await self.connection._async_op_response()
             self._trans_handle = None
+        self._is_active = bool(retaining)
         self.is_dirty = False
 
     async def tpc_begin(self, xid: Any) -> None:
@@ -566,9 +575,9 @@ class AsyncTransaction(Transaction):
         DEBUG_OUTPUT("AsyncTransaction::tpc_prepare()", self._trans_handle, self._tpc_xid)
         self._check_tpc("tpc_prepare")
         self._check_not_prepared()
+        self._tpc_prepared = True
         self.connection._op_prepare2(self._trans_handle, xid_to_description(self._tpc_xid))
         await self.connection._async_op_response()
-        self._tpc_prepared = True
 
     async def tpc_commit(self) -> None:
         DEBUG_OUTPUT("AsyncTransaction::tpc_commit()", self._trans_handle, self._tpc_xid)
@@ -635,7 +644,7 @@ class AsyncTransaction(Transaction):
             # Not rolled back: it stays in limbo when the connection is closed
             self._tpc_ended()
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         DEBUG_OUTPUT("AsyncTransaction::close()", self._trans_handle, self.connection.db_handle)
         self.connection._op_rollback(self._trans_handle)
@@ -1113,14 +1122,14 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
             self._transaction = AsyncTransaction(self, self._autocommit)
         return factory(self)
 
-    def begin(self) -> None:
+    async def begin(self) -> None:
         DEBUG_OUTPUT("AsyncConnection::begin()")
         if not self.sock:
             raise InternalError("Missing socket")
         if self._transaction is None:
             self._transaction = AsyncTransaction(self, self._autocommit)
         self._cursors[self._transaction] = weakref.WeakSet()
-        self._transaction.begin()
+        await self._transaction.begin()
 
     async def commit(self, retaining: bool = False) -> None:
         DEBUG_OUTPUT("AsyncConnection::commit()")
@@ -1264,14 +1273,16 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
 
     async def __aexit__(self, exc: Any, value: Any, traceback: Any) -> None:
         "On successful exit, commit. On exception, rollback. "
-        if self._transaction is not None and self._transaction._tpc_xid is not None and (
-                exc or self._transaction._tpc_prepared):
-            pass    # closing rolls it back, or leaves it in limbo if it is prepared
-        elif exc:
-            await self.rollback()
-        else:
-            await self.commit()
-        await self.close()
+        try:
+            if self._transaction is not None and self._transaction._tpc_xid is not None and (
+                    exc or self._transaction._tpc_prepared):
+                pass    # closing rolls it back, or leaves it in limbo if it is prepared
+            elif exc:
+                await self.rollback()
+            else:
+                await self.commit()
+        finally:
+            await self.close()
 
     async def reconnect(self) -> None:
         self._close()
@@ -1280,7 +1291,7 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
     async def set_autocommit(self, is_autocommit: bool) -> None:
         if self._autocommit != is_autocommit and self._transaction is not None:
             await self.rollback()
-            self._transaction = None
+            self._transaction._autocommit = is_autocommit
         self._autocommit = is_autocommit
 
     async def _db_info(self, info_requests: Sequence[int]) -> list[tuple[int, Any]]:

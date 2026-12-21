@@ -259,8 +259,11 @@ of the Python Database API for Firebird 2.5 and later.
 .. method:: Connection.tpc_prepare()
 
    Performs the first phase. After it no statement can be executed until
-   `tpc_commit()` or `tpc_rollback()`. If it raises an error the transaction
-   is not prepared: call `tpc_rollback()`.
+   `tpc_commit()` or `tpc_rollback()`. If it raises an error after sending the
+   request, the outcome can be unknown: the server may have prepared the
+   transaction before the connection was lost. Try `tpc_rollback()` while the
+   connection is usable; otherwise find the ID with `tpc_recover()` after
+   reconnecting and resolve it according to the commit decision record.
 
 .. method:: Connection.tpc_commit([xid])
 
@@ -316,7 +319,12 @@ account in another one.
                 con.tpc_prepare()
         except Exception:
             for con in begun:
-                con.tpc_rollback()
+                try:
+                    con.tpc_rollback()
+                except Exception:
+                    # Keep trying the other participants. If this transaction
+                    # may have been prepared, resolve it during recovery.
+                    pass
             raise
 
         # Every database has promised that it can commit. Write the decision

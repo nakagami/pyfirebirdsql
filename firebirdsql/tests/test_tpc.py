@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import pickle
 import unittest
 
 import firebirdsql
@@ -16,6 +17,12 @@ class TestXid(unittest.TestCase):
         self.assertEqual(xid, (1, 'global', 'branch'))
         self.assertIsNone(xid.transaction_id)
         self.assertEqual(copy.deepcopy(xid), xid)
+
+        recovered = Xid._make(-2, 'global', 'branch', 42)
+        for copied in (copy.copy(recovered), copy.deepcopy(recovered),
+                       pickle.loads(pickle.dumps(recovered))):
+            self.assertEqual(copied, recovered)
+            self.assertEqual(copied.transaction_id, 42)
 
     def test_invalid(self):
         for args in [
@@ -196,6 +203,33 @@ class TestTwoPhaseCommit(base.TestBase):
         with self.assertRaises(firebirdsql.ProgrammingError):
             self.connection.tpc_begin((1, 'autocommit', ''))
 
+        self.connection.set_autocommit(False)
+        cur = self.connection.cursor()
+        self.connection.set_autocommit(True)
+        cur.execute("INSERT INTO t VALUES (1)")
+        self.connection.set_autocommit(False)
+        self.connection.tpc_begin(self.connection.xid(1, 'retained', ''))
+        cur.execute("INSERT INTO t VALUES (2)")
+        self.connection.tpc_prepare()
+        self.connection.tpc_commit()
+        self.assertEqual(self.ids(), [1, 2])
+
+    def test_explicit_transaction_state(self):
+        conn = self.connection
+        conn.begin()
+        with self.assertRaises(firebirdsql.ProgrammingError):
+            conn.tpc_begin(conn.xid(1, 'explicit', ''))
+        conn.rollback()
+        conn.tpc_begin(conn.xid(1, 'explicit', ''))
+        conn.tpc_commit()
+
+        xid = conn.xid(1, 'autocommit recover', '')
+        self.prepare_and_close(xid, 1)
+        conn.set_autocommit(True)
+        conn.cursor().execute("SELECT 1 FROM RDB$DATABASE").fetchone()
+        conn.tpc_commit(xid)
+        self.assertEqual(self.ids(), [1])
+
     def test_close_unprepared(self):
         conn = self.connect()
         conn.tpc_begin(conn.xid(1, 'unprepared', ''))
@@ -302,6 +336,7 @@ class TestTwoPhaseCommit(base.TestBase):
         with self.assertRaises(firebirdsql.ProgrammingError):
             with conn:
                 conn.tpc_begin(conn.xid(1, 'with', 'c'))
+        self.assertTrue(conn.is_disconnect())
         conn.close()
 
     def test_two_databases(self):
@@ -351,6 +386,8 @@ class TestTwoPhaseCommit(base.TestBase):
             await cur.execute("INSERT INTO t VALUES (1)")
             with self.assertRaises(error):
                 await conn.commit()
+            with self.assertRaises(error):
+                await conn.begin()
             await conn.tpc_prepare()
             with self.assertRaises(error):
                 await cur.execute("INSERT INTO t VALUES (2)")
@@ -379,5 +416,21 @@ class TestTwoPhaseCommit(base.TestBase):
             with self.assertRaises(error):
                 await conn.tpc_commit(commit)
             await conn.close()
+
+            conn = await connect()
+            await conn.begin()
+            with self.assertRaises(error):
+                await conn.tpc_begin(conn.xid(1, 'aio explicit', ''))
+            await conn.rollback()
+            await conn.tpc_begin(conn.xid(1, 'aio explicit', ''))
+            await conn.tpc_commit()
+            cur = conn.cursor()
+            await conn.set_autocommit(True)
+            await cur.execute("INSERT INTO t VALUES (7)")
+            await conn.set_autocommit(False)
+            await conn.tpc_begin(conn.xid(1, 'aio retained', ''))
+            await cur.execute("INSERT INTO t VALUES (8)")
+            await conn.tpc_commit()
+            await conn.close()
         asyncio.run(_test())
-        self.assertEqual(self.ids(), [1, 4, 5])
+        self.assertEqual(self.ids(), [1, 4, 5, 7, 8])

@@ -746,6 +746,10 @@ class Transaction(object):
         self._trans_handle: int | None = None
         self._autocommit = is_autocommit
         self._isolation_level = isolation_level
+        self._is_active = False
+        self.is_dirty = False
+        self._tpc_xid = None
+        self._tpc_prepared = False
 
     # Two-phase commit. A transaction started by tpc_begin() has its ID in
     # _tpc_xid until tpc_commit() or tpc_rollback() ends it.
@@ -766,7 +770,7 @@ class Transaction(object):
             raise ProgrammingError("%s() needs a transaction started with tpc_begin()" % (method,))
 
     def _check_outside(self, method: str) -> None:
-        if self._tpc_xid is not None or (self._trans_handle is not None and self.is_dirty):
+        if self._tpc_xid is not None or (self._is_active and not self._autocommit):
             raise ProgrammingError("%s must be called outside of a transaction: commit or roll back first" % (method,))
 
     def _check_tpc_begin(self) -> None:
@@ -776,12 +780,14 @@ class Transaction(object):
 
     def _tpc_started(self, xid: Xid) -> None:
         self._tpc_xid = xid
+        self._is_active = True
         self.is_dirty = True    # to be ended on the server even if nothing is executed
 
     def _tpc_ended(self) -> None:
         self._trans_handle = None
         self._tpc_xid = None
         self._tpc_prepared = False
+        self._is_active = False
         self.is_dirty = False
 
     def _begin(self) -> None:
@@ -792,6 +798,7 @@ class Transaction(object):
         self.connection._op_transaction(tpb)
         (h, oid, buf) = self.connection._op_response()
         self._trans_handle = None if h < 0 else h
+        self._is_active = self._trans_handle is not None
         DEBUG_OUTPUT(
             "Transaction::_begin()", self.connection.db_handle, isolation_level, self._autocommit, self._trans_handle)
         self.is_dirty = False
@@ -803,7 +810,7 @@ class Transaction(object):
             # Not rolled back: it stays in limbo when the connection is closed
             self._tpc_ended()
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         DEBUG_OUTPUT("Transaction::close()", self._trans_handle, self.connection.db_handle)
         self.connection._op_rollback(self._trans_handle)
@@ -813,6 +820,8 @@ class Transaction(object):
     def begin(self) -> None:
         DEBUG_OUTPUT("Transaction::begin()")
         self._check_not_tpc("begin")
+        if self._is_active:
+            raise ProgrammingError("begin() must be called outside of a transaction: commit or roll back first")
         self._begin()
 
     def savepoint(self, name: str) -> None:
@@ -829,7 +838,7 @@ class Transaction(object):
         self._check_not_tpc("commit")
         if self._trans_handle is None:
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         if retaining:
             self.connection._op_commit_retaining(self._trans_handle)
@@ -838,6 +847,7 @@ class Transaction(object):
             self.connection._op_commit(self._trans_handle)
             (h, oid, buf) = self.connection._op_response()
             self._trans_handle = None
+        self._is_active = bool(retaining)
         self.is_dirty = False
 
     def rollback(self, retaining: bool = False, savepoint: str | None = None) -> None:
@@ -855,7 +865,7 @@ class Transaction(object):
                 self._trans_handle, query='ROLLBACK TO '+savepoint)
             (h, oid, buf) = self.connection._op_response()
             return
-        if not self.is_dirty:
+        if not self._is_active:
             return
         if retaining:
             self.connection._op_rollback_retaining(self._trans_handle)
@@ -864,6 +874,7 @@ class Transaction(object):
             self.connection._op_rollback(self._trans_handle)
             (h, oid, buf) = self.connection._op_response()
             self._trans_handle = None
+        self._is_active = bool(retaining)
         self.is_dirty = False
 
     def tpc_begin(self, xid: Any) -> None:
@@ -877,9 +888,12 @@ class Transaction(object):
         DEBUG_OUTPUT("Transaction::tpc_prepare()", self._trans_handle, self._tpc_xid)
         self._check_tpc("tpc_prepare")
         self._check_not_prepared()
+        # Once prepare is sent, a lost reply leaves the outcome unknown. Treat
+        # the transaction as prepared until it is explicitly resolved or a
+        # recovery connection observes it.
+        self._tpc_prepared = True
         self.connection._op_prepare2(self._trans_handle, xid_to_description(self._tpc_xid))
         self.connection._op_response()
-        self._tpc_prepared = True
 
     def tpc_commit(self) -> None:
         DEBUG_OUTPUT("Transaction::tpc_commit()", self._trans_handle, self._tpc_xid)
@@ -1738,14 +1752,16 @@ class ConnectionBase(WireProtocol):
 
     def __exit__(self, exc: Any, value: Any, traceback: Any) -> None:
         "On successful exit, commit. On exception, rollback. "
-        if self._transaction is not None and self._transaction._tpc_xid is not None and (
-                exc or self._transaction._tpc_prepared):
-            pass    # closing rolls it back, or leaves it in limbo if it is prepared
-        elif exc:
-            self.rollback()
-        else:
-            self.commit()
-        self.close()
+        try:
+            if self._transaction is not None and self._transaction._tpc_xid is not None and (
+                    exc or self._transaction._tpc_prepared):
+                pass    # closing rolls it back, or leaves it in limbo if it is prepared
+            elif exc:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()
 
     def reconnect(self) -> None:
         self._close()
@@ -1757,7 +1773,7 @@ class ConnectionBase(WireProtocol):
     def set_autocommit(self, is_autocommit: bool) -> None:
         if self._autocommit != is_autocommit and self._transaction is not None:
             self.rollback()
-            self._transaction = None
+            self._transaction._autocommit = is_autocommit
         self._autocommit = is_autocommit
 
     def _db_info(self, info_requests: Sequence[int]) -> list[tuple[int, Any]]:
