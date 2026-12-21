@@ -1162,14 +1162,14 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
             self._transaction = AsyncTransaction(self, self._autocommit)
         return factory(self)
 
-    def begin(self) -> None:
+    async def begin(self) -> None:
         DEBUG_OUTPUT("AsyncConnection::begin()")
         if not self.sock:
             raise InternalError("Missing socket")
         if self._transaction is None:
             self._transaction = AsyncTransaction(self, self._autocommit)
         self._cursors[self._transaction] = weakref.WeakSet()
-        self._transaction.begin()
+        await self._transaction.begin()
 
     async def commit(self, retaining: bool = False) -> None:
         DEBUG_OUTPUT("AsyncConnection::commit()")

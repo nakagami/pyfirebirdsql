@@ -362,6 +362,45 @@ class AsyncTestCase(base.TestBase):
 
         asyncio.run(_test())
 
+    def test_aio_begin(self):
+        async def connect(**kwargs):
+            return await firebirdsql.aio.connect(
+                auth_plugin_name=self.auth_plugin_name,
+                wire_crypt=self.wire_crypt,
+                host=self.host,
+                port=self.port,
+                database=self.database,
+                user=self.user,
+                password=self.password,
+                **kwargs
+            )
+
+        async def _test():
+            writer = await connect()
+            cur_w = writer.cursor()
+            await cur_w.execute("CREATE TABLE aio_begin (id INTEGER)")
+            await writer.commit()
+
+            # The snapshot is taken by begin(), not by the first statement
+            reader = await connect(isolation_level=firebirdsql.ISOLATION_LEVEL_REPEATABLE_READ)
+            await reader.begin()
+            await cur_w.execute("INSERT INTO aio_begin VALUES (1)")
+            await writer.commit()
+            cur = reader.cursor()
+            await cur.execute("SELECT COUNT(*) FROM aio_begin")
+            self.assertEqual((await cur.fetchone())[0], 0)
+            await reader.commit()
+
+            await reader.begin()
+            await cur.execute("SELECT COUNT(*) FROM aio_begin")
+            self.assertEqual((await cur.fetchone())[0], 1)
+            await reader.commit()
+
+            await reader.close()
+            await writer.close()
+
+        asyncio.run(_test())
+
 
 if __name__ == "__main__":
     unittest.main()
