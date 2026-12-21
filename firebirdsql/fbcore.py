@@ -44,6 +44,8 @@ from firebirdsql.wireprotocol import WireProtocol, get_crypt
 from firebirdsql.stream import SocketStream
 from firebirdsql.xsqlvar import calc_blr, parse_xsqlda
 from firebirdsql.event_conduit import EventConduit
+from firebirdsql.tpc import (
+    LOOKUP_QUERY, RECOVER_QUERY, Xid, check_found, description_to_xid, find_xid, to_xid, xid_to_description)
 from firebirdsql import srp
 try:    # C implementations when pycryptodome is installed
     from Crypto.Cipher import ARC4
@@ -745,6 +747,43 @@ class Transaction(object):
         self._autocommit = is_autocommit
         self._isolation_level = isolation_level
 
+    # Two-phase commit. A transaction started by tpc_begin() has its ID in
+    # _tpc_xid until tpc_commit() or tpc_rollback() ends it.
+    _tpc_xid: Xid | None = None
+    _tpc_prepared = False
+
+    def _check_not_tpc(self, method: str) -> None:
+        if self._tpc_xid is not None:
+            raise ProgrammingError(
+                "%s() cannot be used in a two-phase commit transaction: use tpc_commit() or tpc_rollback()" % (method,))
+
+    def _check_not_prepared(self) -> None:
+        if self._tpc_prepared:
+            raise ProgrammingError("The transaction is prepared: only tpc_commit() or tpc_rollback() can follow")
+
+    def _check_tpc(self, method: str) -> None:
+        if self._tpc_xid is None:
+            raise ProgrammingError("%s() needs a transaction started with tpc_begin()" % (method,))
+
+    def _check_outside(self, method: str) -> None:
+        if self._tpc_xid is not None or (self._trans_handle is not None and self.is_dirty):
+            raise ProgrammingError("%s must be called outside of a transaction: commit or roll back first" % (method,))
+
+    def _check_tpc_begin(self) -> None:
+        if self._autocommit:
+            raise ProgrammingError("tpc_begin() cannot be used in autocommit mode")
+        self._check_outside("tpc_begin()")
+
+    def _tpc_started(self, xid: Xid) -> None:
+        self._tpc_xid = xid
+        self.is_dirty = True    # to be ended on the server even if nothing is executed
+
+    def _tpc_ended(self) -> None:
+        self._trans_handle = None
+        self._tpc_xid = None
+        self._tpc_prepared = False
+        self.is_dirty = False
+
     def _begin(self) -> None:
         isolation_level = self._isolation_level if self._isolation_level is not None else self.connection.isolation_level
         tpb = self.transaction_parameter_block[isolation_level]
@@ -760,20 +799,25 @@ class Transaction(object):
     def close(self) -> None:
         if self._trans_handle is None:
             return
+        if self._tpc_prepared:
+            # Not rolled back: it stays in limbo when the connection is closed
+            self._tpc_ended()
+            return
         if not self.is_dirty:
             return
         DEBUG_OUTPUT("Transaction::close()", self._trans_handle, self.connection.db_handle)
         self.connection._op_rollback(self._trans_handle)
         (h, oid, buf) = self.connection._op_response()
-        self._trans_handle = None
-        self.is_dirty = False
+        self._tpc_ended()
 
     def begin(self) -> None:
         DEBUG_OUTPUT("Transaction::begin()")
+        self._check_not_tpc("begin")
         self._begin()
 
     def savepoint(self, name: str) -> None:
         DEBUG_OUTPUT("Transaction::savepoint()", name)
+        self._check_not_prepared()
         if self._trans_handle is None:
             return
         self.connection._op_exec_immediate(self._trans_handle, query='SAVEPOINT '+name)
@@ -782,6 +826,7 @@ class Transaction(object):
     def commit(self, retaining: bool = False) -> None:
         DEBUG_OUTPUT(
             "Transaction::commit()", self._trans_handle, self.connection.db_handle, retaining)
+        self._check_not_tpc("commit")
         if self._trans_handle is None:
             return
         if not self.is_dirty:
@@ -799,6 +844,10 @@ class Transaction(object):
         DEBUG_OUTPUT(
             "Transaction::rollback()", self._trans_handle,
             self.connection.db_handle, retaining, savepoint)
+        if savepoint:
+            self._check_not_prepared()
+        else:
+            self._check_not_tpc("rollback")
         if self._trans_handle is None:
             return
         if savepoint:
@@ -816,6 +865,35 @@ class Transaction(object):
             (h, oid, buf) = self.connection._op_response()
             self._trans_handle = None
         self.is_dirty = False
+
+    def tpc_begin(self, xid: Any) -> None:
+        DEBUG_OUTPUT("Transaction::tpc_begin()", xid)
+        xid = to_xid(xid)
+        self._check_tpc_begin()
+        self.check_trans_handle()
+        self._tpc_started(xid)
+
+    def tpc_prepare(self) -> None:
+        DEBUG_OUTPUT("Transaction::tpc_prepare()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_prepare")
+        self._check_not_prepared()
+        self.connection._op_prepare2(self._trans_handle, xid_to_description(self._tpc_xid))
+        self.connection._op_response()
+        self._tpc_prepared = True
+
+    def tpc_commit(self) -> None:
+        DEBUG_OUTPUT("Transaction::tpc_commit()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_commit")
+        self.connection._op_commit(self._trans_handle)
+        self.connection._op_response()
+        self._tpc_ended()
+
+    def tpc_rollback(self) -> None:
+        DEBUG_OUTPUT("Transaction::tpc_rollback()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_rollback")
+        self.connection._op_rollback(self._trans_handle)
+        self.connection._op_response()
+        self._tpc_ended()
 
     def _trans_info(self, info_requests: Sequence[int]) -> list[tuple[int, bytes]]:
         if info_requests[-1] == isc_info_end:
@@ -857,6 +935,7 @@ class Transaction(object):
             return results
 
     def check_trans_handle(self) -> None:
+        self._check_not_prepared()
         if self._trans_handle is None:
             self._begin()
 
@@ -1476,6 +1555,85 @@ class ConnectionBase(WireProtocol):
         if self._transaction:
             self._transaction.rollback(retaining=retaining, savepoint=savepoint)
 
+    def xid(self, format_id: int, gtrid: str, bqual: str) -> Xid:
+        """Make a transaction ID for the tpc_*() methods: a non-negative
+        integer and two strings of at most 64 bytes each."""
+        return Xid(format_id, gtrid, bqual)
+
+    def tpc_begin(self, xid: Any) -> None:
+        """Start a two-phase commit transaction with the given ID.
+        Call it outside of a transaction."""
+        DEBUG_OUTPUT("Connection::tpc_begin()", xid)
+        if self._transaction is None:
+            self._transaction = Transaction(self, self._autocommit)
+        self._cursors.setdefault(self._transaction, weakref.WeakSet())
+        self._transaction.tpc_begin(xid)
+
+    def tpc_prepare(self) -> None:
+        """First phase: after it the transaction can only be ended with
+        tpc_commit() or tpc_rollback(), here or, once this connection is
+        closed or lost, from another one."""
+        if self._transaction is None:
+            raise ProgrammingError("tpc_prepare() needs a transaction started with tpc_begin()")
+        self._transaction.tpc_prepare()
+
+    def tpc_commit(self, xid: Any = None) -> None:
+        """Without `xid`, commit the transaction started with tpc_begin(): the
+        second phase if it is prepared, else in a single phase. With `xid`,
+        commit a transaction left prepared, see tpc_recover()."""
+        if xid is not None:
+            self._tpc_resolve("tpc_commit(xid)", xid, self._op_commit)
+        elif self._transaction is None:
+            raise ProgrammingError("tpc_commit() needs a transaction started with tpc_begin()")
+        else:
+            self._transaction.tpc_commit()
+
+    def tpc_rollback(self, xid: Any = None) -> None:
+        """Without `xid`, roll back the transaction started with tpc_begin().
+        With `xid`, roll back a transaction left prepared, see tpc_recover()."""
+        if xid is not None:
+            self._tpc_resolve("tpc_rollback(xid)", xid, self._op_rollback)
+        elif self._transaction is None:
+            raise ProgrammingError("tpc_rollback() needs a transaction started with tpc_begin()")
+        else:
+            self._transaction.tpc_rollback()
+
+    def tpc_recover(self) -> list[Xid]:
+        """IDs of the transactions of this database that are prepared and
+        neither committed nor rolled back, oldest first."""
+        DEBUG_OUTPUT("Connection::tpc_recover()")
+        rows = self._tpc_query(RECOVER_QUERY)
+        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
+        return [xid for xid in xids if xid is not None]
+
+    def _tpc_query(self, query: str, params: Sequence[Any] = ()) -> list:
+        # a transaction of its own: the one of the connection is not touched
+        trans = Transaction(self, isolation_level=ISOLATION_LEVEL_READ_COMMITED_RO)
+        try:
+            cur = Cursor(trans)
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            cur.close()
+        finally:
+            trans.close()
+            self._cursors.pop(trans, None)
+        return rows
+
+    def _tpc_resolve(self, method: str, xid: Any, op: Any) -> None:
+        DEBUG_OUTPUT("Connection::_tpc_resolve()", method, xid)
+        if self._transaction is not None:
+            self._transaction._check_outside(method)
+        xid = to_xid(xid)
+        if xid.transaction_id is None:
+            transaction_id = find_xid(xid, self.tpc_recover()).transaction_id
+        else:
+            # from tpc_recover(): look at this one only, not at all of them again
+            transaction_id = check_found(xid, self._tpc_query(LOOKUP_QUERY, (xid.transaction_id,)))
+        self._op_reconnect(transaction_id)
+        (h, oid, buf) = self._op_response()
+        op(h)
+        self._op_response()
+
     def execute_immediate(self, query: str) -> None:
         if self._transaction is None:
             self._transaction = Transaction(self, self._autocommit)
@@ -1580,7 +1738,10 @@ class ConnectionBase(WireProtocol):
 
     def __exit__(self, exc: Any, value: Any, traceback: Any) -> None:
         "On successful exit, commit. On exception, rollback. "
-        if exc:
+        if self._transaction is not None and self._transaction._tpc_xid is not None and (
+                exc or self._transaction._tpc_prepared):
+            pass    # closing rolls it back, or leaves it in limbo if it is prepared
+        elif exc:
             self.rollback()
         else:
             self.commit()

@@ -165,6 +165,7 @@ class WireProtocol(object):
     op_transaction = 29
     op_commit = 30
     op_rollback = 31
+    op_reconnect = 33
     op_open_blob = 35
     op_get_segment = 36
     op_put_segment = 37
@@ -175,6 +176,7 @@ class WireProtocol(object):
     op_que_events = 48
     op_cancel_events = 49
     op_commit_retaining = 50
+    op_prepare2 = 51
     op_event = 52
     op_connect_request = 53
     op_open_blob2 = 56
@@ -655,6 +657,28 @@ class WireProtocol(object):
         p = Packer()
         p.pack_int(self.op_rollback_retaining)
         p.pack_int(trans_handle)
+        self.sock.send(p.get_buffer())
+
+    @wire_operation
+    def _op_prepare2(self, trans_handle, description):
+        "First phase of a two-phase commit"
+        p = Packer()
+        p.pack_int(self.op_prepare2)
+        p.pack_int(trans_handle)
+        p.pack_bytes(description)
+        self.sock.send(p.get_buffer())
+
+    @wire_operation
+    def _op_reconnect(self, transaction_id):
+        "Get a handle for a prepared (limbo) transaction"
+        if self.db_handle is None:
+            raise OperationalError('_op_reconnect() Invalid db handle')
+        # 8 bytes only when needed: Firebird 2.5 knows only 4
+        n = 4 if transaction_id < 2**31 else 8
+        p = Packer()
+        p.pack_int(self.op_reconnect)
+        p.pack_int(self.db_handle)
+        p.pack_bytes(transaction_id.to_bytes(n, 'little'))
         self.sock.send(p.get_buffer())
 
     @wire_operation

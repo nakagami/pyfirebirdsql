@@ -34,6 +34,7 @@ from firebirdsql.fbcore import Connection as Connection
 from firebirdsql.array import (
     Array as Array, ArrayDimension as ArrayDimension, ArrayMeta as ArrayMeta
 )
+from firebirdsql.tpc import Xid as Xid
 import firebirdsql.services
 from firebirdsql.err import (
     Warning as Warning,

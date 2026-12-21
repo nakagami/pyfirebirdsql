@@ -121,6 +121,11 @@ subsection elsewhere.
       savepoint, rather than rolling back entirely. For details, see the
       Advanced Transaction Control: Savepoints section of this document.
 
+   The optional two-phase commit extensions of the DB API are supported: the
+   methods `xid`, `tpc_begin`, `tpc_prepare`, `tpc_commit`, `tpc_rollback` and
+   `tpc_recover`. For how to use them, see the Advanced Transaction Control:
+   Two-Phase Commit section of this document.
+
 
 .. class:: Cursor
 
