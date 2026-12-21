@@ -220,6 +220,190 @@ The output of the example program is shown below.
       []
 
 
+Two-Phase Commit
+----------------
+
+A two-phase commit makes one unit of work out of transactions in several
+databases, or in a database and another system such as a message queue:
+either all of them are committed or none is.
+
+* In the first phase every participant *prepares* its transaction. The
+  database checks that it can be committed and stores that promise on disk.
+* In the second phase, only if all of them could be prepared, every
+  participant commits. Otherwise all of them roll back.
+
+pyfirebirdsql implements the `Two-Phase Commit Extensions
+<https://peps.python.org/pep-0249/#optional-two-phase-commit-extensions>`__
+of the Python Database API for Firebird 2.5 and later.
+
+.. method:: Connection.xid(format_id, gtrid, bqual)
+
+   Makes a transaction ID to pass to the other methods. `format_id` is an
+   integer from 0 to 2147483647; `gtrid` (global transaction ID) and `bqual`
+   (branch qualifier) are strings of at most 64 bytes in UTF-8. Use the same
+   `format_id` and `gtrid` for all the transactions that belong together, and
+   a different `bqual` for each. The result is a
+   sequence of these three items, which are also its attributes. A plain
+   tuple `(format_id, gtrid, bqual)` is accepted wherever an ID is.
+
+.. method:: Connection.tpc_begin(xid)
+
+   Starts a two-phase commit transaction with that ID. Call it outside of a
+   transaction, that is, with nothing executed since the last commit or
+   rollback; a `SELECT` counts too. It is not available in autocommit mode.
+
+   Until the transaction ends, `commit()`, `rollback()` and `begin()` raise
+   `ProgrammingError`. `savepoint(name)` and `rollback(savepoint=name)` can
+   be used before `tpc_prepare()`.
+
+.. method:: Connection.tpc_prepare()
+
+   Performs the first phase. After it no statement can be executed until
+   `tpc_commit()` or `tpc_rollback()`. If it raises an error the transaction
+   is not prepared: call `tpc_rollback()`.
+
+.. method:: Connection.tpc_commit([xid])
+
+   Without `xid`, commits the transaction started with `tpc_begin()`. If
+   `tpc_prepare()` was not called this is an ordinary, single-phase commit.
+
+   With `xid`, commits a transaction left prepared by another connection. Call
+   this form outside of a transaction.
+
+.. method:: Connection.tpc_rollback([xid])
+
+   Without `xid`, rolls back the transaction started with `tpc_begin()`,
+   prepared or not. With `xid`, rolls back a transaction left prepared by
+   another connection.
+
+.. method:: Connection.tpc_recover()
+
+   Returns the IDs of the transactions of this database that are prepared but
+   neither committed nor rolled back, oldest first. Pass them to
+   `tpc_commit(xid)` or `tpc_rollback(xid)`. The attribute `transaction_id`
+   of each is the number of the Firebird transaction.
+
+Calling one of these methods at the wrong moment, or with an ID that does not
+belong to a prepared transaction, raises `ProgrammingError`.
+
+The following program moves an amount from an account in one database to an
+account in another one.
+
+.. sourcecode:: python
+
+    import uuid
+    import firebirdsql
+
+    FORMAT_ID = 1       # any number, to tell your transactions from others
+
+    def transfer(bank_a, bank_b, account, amount):
+        gtrid = str(uuid.uuid4())
+        connections = [bank_a, bank_b]
+        begun = []
+        try:
+            for bqual, con in zip(['bank_a', 'bank_b'], connections):
+                con.tpc_begin(con.xid(FORMAT_ID, gtrid, bqual))
+                begun.append(con)
+
+            bank_a.cursor().execute(
+                "update accounts set balance = balance - ? where id = ?",
+                [amount, account])
+            bank_b.cursor().execute(
+                "update accounts set balance = balance + ? where id = ?",
+                [amount, account])
+
+            for con in connections:         # first phase
+                con.tpc_prepare()
+        except Exception:
+            for con in begun:
+                con.tpc_rollback()
+            raise
+
+        # Every database has promised that it can commit. Write the decision
+        # down before acting on it, see below.
+        remember_commit(gtrid)
+
+        for con in connections:             # second phase
+            con.tpc_commit()
+
+Recovering after a crash
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+A prepared transaction outlives its connection. If the program or the network
+fails after `tpc_prepare()`, or the connection is simply closed, the
+transaction stays *in limbo* until somebody ends it. That is the purpose of the
+first phase, but it means that **a program which uses two-phase commit has to
+resolve what an earlier run may have left behind**:
+
+* the rows changed by a transaction in limbo cannot be changed, nor even read,
+  by others: they get the error "record from transaction N is stuck in limbo";
+* the server never resolves it by itself.
+
+What to do with it depends on whether the second phase had been decided, and
+the database cannot know. The program has to record that decision in a safe
+place *after* all the participants are prepared and *before* the first one is
+committed. On the next start, commit what was decided and roll back the rest:
+
+.. sourcecode:: python
+
+    def recover(con):
+        for xid in con.tpc_recover():
+            if xid.format_id != FORMAT_ID:
+                continue                    # somebody else's transaction
+            if was_commit_decided(xid.gtrid):
+                con.tpc_commit(xid)
+            else:
+                con.tpc_rollback(xid)
+
+    recover(bank_a)
+    recover(bank_b)
+
+Here `remember_commit()` and `was_commit_decided()` are yours to write. A row
+in a table of one of the databases will do, inserted and committed through a
+separate connection.
+
+Run it when no other program is in the middle of a two-phase commit with the
+same `format_id`: `tpc_recover()` also lists transactions whose owner is still
+connected and about to commit them. Firebird 6 refuses to resolve one of those,
+after waiting some seconds; earlier versions do as they are told.
+
+Things to know
+~~~~~~~~~~~~~~
+
+* Closing a connection, also by leaving a `with` block, rolls back a
+  transaction that is not prepared, and leaves one that is prepared in limbo.
+  A `with` block that ends normally with a transaction begun but neither
+  prepared nor committed raises `ProgrammingError`.
+* Firebird does not require the IDs to be unique. If two prepared transactions
+  have the same one, `tpc_commit(xid)` accepts only the objects returned by
+  `tpc_recover()`.
+* The ID is stored in `RDB$TRANSACTIONS`, in the format that the Java driver,
+  Jaybird, uses for XA transactions. Transactions prepared by other means,
+  such as the distributed transactions of the Firebird client library, are not
+  returned by `tpc_recover()`.
+* An administrator can list the transactions in limbo with `gfix -list` and end
+  them with `gfix -commit` or `gfix -rollback`, followed by the transaction
+  number and the database. `gfix` adds "Transaction description item unknown",
+  because it does not know this format; this does no harm.
+* Firebird keeps a row in `RDB$TRANSACTIONS` for every transaction that was
+  rolled back after being prepared, or that was resolved by another connection.
+
+With asyncio
+~~~~~~~~~~~~
+
+The connections of `firebirdsql.aio` have the same methods. All but `xid()`
+are coroutines:
+
+.. sourcecode:: python
+
+    con = await firebirdsql.aio.connect(...)
+    await con.tpc_begin(con.xid(1, 'order 1234', 'stock'))
+    cur = con.cursor()
+    await cur.execute("update stock set quantity = quantity - 1 where id = ?", [7])
+    await con.tpc_prepare()
+    await con.tpc_commit()
+
+
 Prepared Statements
 ===================
 

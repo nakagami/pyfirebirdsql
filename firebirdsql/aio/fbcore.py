@@ -44,6 +44,7 @@ from firebirdsql.wireprotocol import WireProtocol, get_crypt
 from firebirdsql.aio.stream import AsyncSocketStream
 from firebirdsql.xsqlvar import calc_blr, parse_xsqlda
 from firebirdsql.aio.xsqlvar import async_parse_xsqlda
+from firebirdsql.tpc import RECOVER_QUERY, Xid, description_to_xid, find_xid, to_xid, xid_to_description
 from firebirdsql import srp
 try:
     from Crypto.Cipher import ARC4
@@ -499,10 +500,12 @@ class AsyncTransaction(Transaction):
 
     async def begin(self) -> None:
         DEBUG_OUTPUT("AsyncTransaction::begin()")
+        self._check_not_tpc("begin")
         await self._begin()
 
     async def savepoint(self, name: str) -> None:
         DEBUG_OUTPUT("AsyncTransaction::savepoint()", name)
+        self._check_not_prepared()
         if self._trans_handle is None:
             return
         self.connection._op_exec_immediate(self._trans_handle, query='SAVEPOINT '+name)
@@ -511,6 +514,7 @@ class AsyncTransaction(Transaction):
     async def commit(self, retaining: bool = False) -> None:
         DEBUG_OUTPUT(
             "AsyncTransaction::commit()", self._trans_handle, self.connection.db_handle, retaining)
+        self._check_not_tpc("commit")
         if self._trans_handle is None:
             return
         if not self.is_dirty:
@@ -528,6 +532,10 @@ class AsyncTransaction(Transaction):
         DEBUG_OUTPUT(
             "AsyncTransaction::rollback()", self._trans_handle,
             self.connection.db_handle, retaining, savepoint)
+        if savepoint:
+            self._check_not_prepared()
+        else:
+            self._check_not_tpc("rollback")
         if self._trans_handle is None:
             return
         if savepoint:
@@ -545,6 +553,35 @@ class AsyncTransaction(Transaction):
             (h, oid, buf) = await self.connection._async_op_response()
             self._trans_handle = None
         self.is_dirty = False
+
+    async def tpc_begin(self, xid: Any) -> None:
+        DEBUG_OUTPUT("AsyncTransaction::tpc_begin()", xid)
+        xid = to_xid(xid)
+        self._check_tpc_begin()
+        await self.check_trans_handle()
+        self._tpc_started(xid)
+
+    async def tpc_prepare(self) -> None:
+        DEBUG_OUTPUT("AsyncTransaction::tpc_prepare()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_prepare")
+        self._check_not_prepared()
+        self.connection._op_prepare2(self._trans_handle, xid_to_description(self._tpc_xid))
+        await self.connection._async_op_response()
+        self._tpc_prepared = True
+
+    async def tpc_commit(self) -> None:
+        DEBUG_OUTPUT("AsyncTransaction::tpc_commit()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_commit")
+        self.connection._op_commit(self._trans_handle)
+        await self.connection._async_op_response()
+        self._tpc_ended()
+
+    async def tpc_rollback(self) -> None:
+        DEBUG_OUTPUT("AsyncTransaction::tpc_rollback()", self._trans_handle, self._tpc_xid)
+        self._check_tpc("tpc_rollback")
+        self.connection._op_rollback(self._trans_handle)
+        await self.connection._async_op_response()
+        self._tpc_ended()
 
     async def _trans_info(self, info_requests: Sequence[int]) -> list[tuple[int, Any]]:
         if info_requests[-1] == isc_info_end:
@@ -586,110 +623,23 @@ class AsyncTransaction(Transaction):
             return results
 
     async def check_trans_handle(self) -> None:
+        self._check_not_prepared()
         if self._trans_handle is None:
             await self._begin()
 
     async def close(self) -> None:
         if self._trans_handle is None:
             return
-        if not self.is_dirty:
-            return
-        DEBUG_OUTPUT("AsyncTransaction::close()", self._trans_handle, self.connection.db_handle)
-        self.connection._op_rollback(self._trans_handle)
-        (h, oid, buf) = await self.connection._async_op_response()
-        self._trans_handle = None
-        self.is_dirty = False
-
-        DEBUG_OUTPUT(
-            "AsyncTransaction::commit()", self._trans_handle, self.connection.db_handle, retaining)
-        if self._trans_handle is None:
-            return
-        if not self.is_dirty:
-            return
-        if retaining:
-            self.connection._op_commit_retaining(self._trans_handle)
-            (h, oid, buf) = await self.connection._async_op_response()
-        else:
-            self.connection._op_commit(self._trans_handle)
-            (h, oid, buf) = await self.connection._async_op_response()
-            self._trans_handle = None
-        self.is_dirty = False
-
-    async def rollback(self, retaining=False, savepoint=None):
-        DEBUG_OUTPUT(
-            "AsyncTransaction::rollback()", self._trans_handle,
-            self.connection.db_handle, retaining, savepoint)
-        if self._trans_handle is None:
-            return
-        if savepoint:
-            self.connection._op_exec_immediate(
-                self._trans_handle, query='ROLLBACK TO '+savepoint)
-            (h, oid, buf) = await self.connection._async_op_response()
-            return
-        if not self.is_dirty:
-            return
-        if retaining:
-            self.connection._op_rollback_retaining(self._trans_handle)
-            (h, oid, buf) = await self.connection._async_op_response()
-        else:
-            self.connection._op_rollback(self._trans_handle)
-            (h, oid, buf) = await self.connection._async_op_response()
-            self._trans_handle = None
-        self.is_dirty = False
-
-    async def _trans_info(self, info_requests):
-        if info_requests[-1] == isc_info_end:
-            self.connection._op_info_transaction(self.trans_handle, bytes(info_requests))
-        else:
-            self.connection._op_info_transaction(
-                self.trans_handle, bytes(info_requests+type(info_requests)([isc_info_end])))
-        (h, oid, buf) = await self.connection._async_op_response()
-        i = 0
-        i_request = 0
-        r = []
-        while i < len(buf):
-            req = buf[i]
-            if req == isc_info_end:
-                break
-            assert req == info_requests[i_request] or req == isc_info_error
-            ln = bytes_to_int(buf[i+1:i+3])
-            r.append((req, buf[i+3:i+3+ln]))
-            i = i + 3 + ln
-
-            i_request += 1
-        return r
-
-    async def trans_info(self, info_requests):
-        if type(info_requests) == int:  # singleton
-            r = self._trans_info([info_requests])
-            return {info_requests: r[1][0]}
-        else:
-            results = {}
-            rs = await self._trans_info(info_requests)
-            for i in range(len(info_requests)):
-                if rs[i][0] == isc_info_tra_isolation:
-                    v = (rs[i][1][0], rs[i][1][1])
-                elif rs[i][0] == isc_info_error:
-                    v = None
-                else:
-                    v = bytes_to_int(rs[i][1])
-                results[info_requests[i]] = v
-            return results
-
-    async def check_trans_handle(self):
-        if self._trans_handle is None:
-            await self._begin()
-
-    async def close(self):
-        if self._trans_handle is None:
+        if self._tpc_prepared:
+            # Not rolled back: it stays in limbo when the connection is closed
+            self._tpc_ended()
             return
         if not self.is_dirty:
             return
         DEBUG_OUTPUT("AsyncTransaction::close()", self._trans_handle, self.connection.db_handle)
         self.connection._op_rollback(self._trans_handle)
         (h, oid, buf) = await self.connection._async_op_response()
-        self._trans_handle = None
-        self.is_dirty = False
+        self._tpc_ended()
 
 
 class AsyncConnectionResponseMixin(ConnectionResponseMixin):
@@ -1185,6 +1135,71 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
         if self._transaction:
             await self._transaction.rollback(retaining=retaining, savepoint=savepoint)
 
+    async def tpc_begin(self, xid: Any) -> None:
+        """Start a two-phase commit transaction with the given ID.
+        Call it outside of a transaction."""
+        DEBUG_OUTPUT("AsyncConnection::tpc_begin()", xid)
+        if self._transaction is None:
+            self._transaction = AsyncTransaction(self, self._autocommit)
+        self._cursors.setdefault(self._transaction, weakref.WeakSet())
+        await self._transaction.tpc_begin(xid)
+
+    async def tpc_prepare(self) -> None:
+        """First phase: after it the transaction can only be ended with
+        tpc_commit() or tpc_rollback(), here or, once this connection is
+        closed or lost, from another one."""
+        if self._transaction is None:
+            raise ProgrammingError("tpc_prepare() needs a transaction started with tpc_begin()")
+        await self._transaction.tpc_prepare()
+
+    async def tpc_commit(self, xid: Any = None) -> None:
+        """Without `xid`, commit the transaction started with tpc_begin(): the
+        second phase if it is prepared, else in a single phase. With `xid`,
+        commit a transaction left prepared, see tpc_recover()."""
+        if xid is not None:
+            await self._tpc_resolve("tpc_commit(xid)", xid, self._op_commit)
+        elif self._transaction is None:
+            raise ProgrammingError("tpc_commit() needs a transaction started with tpc_begin()")
+        else:
+            await self._transaction.tpc_commit()
+
+    async def tpc_rollback(self, xid: Any = None) -> None:
+        """Without `xid`, roll back the transaction started with tpc_begin().
+        With `xid`, roll back a transaction left prepared, see tpc_recover()."""
+        if xid is not None:
+            await self._tpc_resolve("tpc_rollback(xid)", xid, self._op_rollback)
+        elif self._transaction is None:
+            raise ProgrammingError("tpc_rollback() needs a transaction started with tpc_begin()")
+        else:
+            await self._transaction.tpc_rollback()
+
+    async def tpc_recover(self) -> list[Xid]:
+        """IDs of the transactions of this database that are prepared and
+        neither committed nor rolled back, oldest first."""
+        DEBUG_OUTPUT("AsyncConnection::tpc_recover()")
+        # a transaction of its own: the one of the connection is not touched
+        trans = AsyncTransaction(self, isolation_level=ISOLATION_LEVEL_READ_COMMITED_RO)
+        try:
+            cur = AsyncCursor(trans)
+            await cur.execute(RECOVER_QUERY)
+            rows = await cur.fetchall()
+            await cur.close()
+        finally:
+            await trans.close()
+            self._cursors.pop(trans, None)
+        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
+        return [xid for xid in xids if xid is not None]
+
+    async def _tpc_resolve(self, method: str, xid: Any, op: Any) -> None:
+        DEBUG_OUTPUT("AsyncConnection::_tpc_resolve()", method, xid)
+        if self._transaction is not None:
+            self._transaction._check_outside(method)
+        found = find_xid(xid, await self.tpc_recover())
+        self._op_reconnect(found.transaction_id)
+        (h, oid, buf) = await self._async_op_response()
+        op(h)
+        await self._async_op_response()
+
     async def execute_immediate(self, query: str) -> None:
         if self._transaction is None:
             self._transaction = AsyncTransaction(self, self._autocommit)
@@ -1239,7 +1254,10 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
 
     async def __aexit__(self, exc: Any, value: Any, traceback: Any) -> None:
         "On successful exit, commit. On exception, rollback. "
-        if exc:
+        if self._transaction is not None and self._transaction._tpc_xid is not None and (
+                exc or self._transaction._tpc_prepared):
+            pass    # closing rolls it back, or leaves it in limbo if it is prepared
+        elif exc:
             await self.rollback()
         else:
             await self.commit()
