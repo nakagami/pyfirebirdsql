@@ -47,6 +47,10 @@ RECOVER_QUERY = '''SELECT RDB$TRANSACTION_ID, RDB$TRANSACTION_DESCRIPTION
     FROM RDB$TRANSACTIONS WHERE RDB$TRANSACTION_STATE = 1
     ORDER BY RDB$TRANSACTION_ID'''
 
+# The same for one of them, by its number: one row at most, however many are in limbo
+LOOKUP_QUERY = '''SELECT RDB$TRANSACTION_DESCRIPTION
+    FROM RDB$TRANSACTIONS WHERE RDB$TRANSACTION_ID = ? AND RDB$TRANSACTION_STATE = 1'''
+
 
 class Xid(tuple):
     """Transaction ID: the sequence (format_id, gtrid, bqual).
@@ -140,6 +144,15 @@ def description_to_xid(description: Any, transaction_id: int) -> Xid | None:
     except struct.error:
         return None
     return Xid._make(format_id, ids[0], ids[1], transaction_id)
+
+
+def check_found(xid: Xid, rows: list) -> int:
+    """`rows` are the result of LOOKUP_QUERY for xid.transaction_id. The number
+    belongs to the database that tpc_recover() was called for: on another one,
+    it may stand for another transaction."""
+    if len(rows) != 1 or description_to_xid(rows[0][0], xid.transaction_id) != xid:
+        raise ProgrammingError("%r is not a prepared transaction of this database" % (xid,))
+    return xid.transaction_id
 
 
 def find_xid(xid: Any, recovered: list[Xid]) -> Xid:

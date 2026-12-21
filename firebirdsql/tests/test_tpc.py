@@ -4,7 +4,7 @@ import unittest
 
 import firebirdsql
 from firebirdsql.tests import base
-from firebirdsql.tpc import description_to_xid, xid_to_description
+from firebirdsql.tpc import Xid, description_to_xid, xid_to_description
 
 
 class TestXid(unittest.TestCase):
@@ -228,6 +228,23 @@ class TestTwoPhaseCommit(base.TestBase):
         conn.cursor().execute("INSERT INTO t VALUES (3)")
         conn.commit()
         self.assertEqual(self.ids(), [1, 3])
+
+    def test_recover_forged_number(self):
+        # A number from tpc_recover() that does not belong to the ID, as it
+        # may happen with an ID of another database
+        conn = self.connection
+        a, b = conn.xid(7, 'forged', 'a'), conn.xid(7, 'forged', 'b')
+        self.prepare_and_close(a, 1)
+        self.prepare_and_close(b, 2)
+        recovered_a, recovered_b = conn.tpc_recover()
+        forged = Xid._make(7, 'forged', 'a', recovered_b.transaction_id)
+        for resolve in (conn.tpc_commit, conn.tpc_rollback):
+            with self.assertRaises(firebirdsql.ProgrammingError):
+                resolve(forged)
+        self.assertEqual(conn.tpc_recover(), [a, b])
+        conn.tpc_commit(recovered_a)
+        conn.tpc_rollback(recovered_b)
+        self.assertEqual(self.ids(), [1])
 
     def test_recover_same_xid(self):
         # Firebird does not require the IDs to be unique

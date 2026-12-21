@@ -44,7 +44,8 @@ from firebirdsql.wireprotocol import WireProtocol, get_crypt
 from firebirdsql.stream import SocketStream
 from firebirdsql.xsqlvar import calc_blr, parse_xsqlda
 from firebirdsql.event_conduit import EventConduit
-from firebirdsql.tpc import RECOVER_QUERY, Xid, description_to_xid, find_xid, to_xid, xid_to_description
+from firebirdsql.tpc import (
+    LOOKUP_QUERY, RECOVER_QUERY, Xid, check_found, description_to_xid, find_xid, to_xid, xid_to_description)
 from firebirdsql import srp
 try:    # C implementations when pycryptodome is installed
     from Crypto.Cipher import ARC4
@@ -1601,25 +1602,34 @@ class ConnectionBase(WireProtocol):
         """IDs of the transactions of this database that are prepared and
         neither committed nor rolled back, oldest first."""
         DEBUG_OUTPUT("Connection::tpc_recover()")
+        rows = self._tpc_query(RECOVER_QUERY)
+        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
+        return [xid for xid in xids if xid is not None]
+
+    def _tpc_query(self, query: str, params: Sequence[Any] = ()) -> list:
         # a transaction of its own: the one of the connection is not touched
         trans = Transaction(self, isolation_level=ISOLATION_LEVEL_READ_COMMITED_RO)
         try:
             cur = Cursor(trans)
-            cur.execute(RECOVER_QUERY)
+            cur.execute(query, params)
             rows = cur.fetchall()
             cur.close()
         finally:
             trans.close()
             self._cursors.pop(trans, None)
-        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
-        return [xid for xid in xids if xid is not None]
+        return rows
 
     def _tpc_resolve(self, method: str, xid: Any, op: Any) -> None:
         DEBUG_OUTPUT("Connection::_tpc_resolve()", method, xid)
         if self._transaction is not None:
             self._transaction._check_outside(method)
-        found = find_xid(xid, self.tpc_recover())
-        self._op_reconnect(found.transaction_id)
+        xid = to_xid(xid)
+        if xid.transaction_id is None:
+            transaction_id = find_xid(xid, self.tpc_recover()).transaction_id
+        else:
+            # from tpc_recover(): look at this one only, not at all of them again
+            transaction_id = check_found(xid, self._tpc_query(LOOKUP_QUERY, (xid.transaction_id,)))
+        self._op_reconnect(transaction_id)
         (h, oid, buf) = self._op_response()
         op(h)
         self._op_response()

@@ -44,7 +44,8 @@ from firebirdsql.wireprotocol import WireProtocol, get_crypt
 from firebirdsql.aio.stream import AsyncSocketStream
 from firebirdsql.xsqlvar import calc_blr, parse_xsqlda
 from firebirdsql.aio.xsqlvar import async_parse_xsqlda
-from firebirdsql.tpc import RECOVER_QUERY, Xid, description_to_xid, find_xid, to_xid, xid_to_description
+from firebirdsql.tpc import (
+    LOOKUP_QUERY, RECOVER_QUERY, Xid, check_found, description_to_xid, find_xid, to_xid, xid_to_description)
 from firebirdsql import srp
 try:
     from Crypto.Cipher import ARC4
@@ -1177,25 +1178,34 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
         """IDs of the transactions of this database that are prepared and
         neither committed nor rolled back, oldest first."""
         DEBUG_OUTPUT("AsyncConnection::tpc_recover()")
+        rows = await self._tpc_query(RECOVER_QUERY)
+        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
+        return [xid for xid in xids if xid is not None]
+
+    async def _tpc_query(self, query: str, params: Sequence[Any] = ()) -> list:
         # a transaction of its own: the one of the connection is not touched
         trans = AsyncTransaction(self, isolation_level=ISOLATION_LEVEL_READ_COMMITED_RO)
         try:
             cur = AsyncCursor(trans)
-            await cur.execute(RECOVER_QUERY)
+            await cur.execute(query, params)
             rows = await cur.fetchall()
             await cur.close()
         finally:
             await trans.close()
             self._cursors.pop(trans, None)
-        xids = [description_to_xid(description, transaction_id) for transaction_id, description in rows]
-        return [xid for xid in xids if xid is not None]
+        return rows
 
     async def _tpc_resolve(self, method: str, xid: Any, op: Any) -> None:
         DEBUG_OUTPUT("AsyncConnection::_tpc_resolve()", method, xid)
         if self._transaction is not None:
             self._transaction._check_outside(method)
-        found = find_xid(xid, await self.tpc_recover())
-        self._op_reconnect(found.transaction_id)
+        xid = to_xid(xid)
+        if xid.transaction_id is None:
+            transaction_id = find_xid(xid, await self.tpc_recover()).transaction_id
+        else:
+            # from tpc_recover(): look at this one only, not at all of them again
+            transaction_id = check_found(xid, await self._tpc_query(LOOKUP_QUERY, (xid.transaction_id,)))
+        self._op_reconnect(transaction_id)
         (h, oid, buf) = await self._async_op_response()
         op(h)
         await self._async_op_response()
