@@ -386,4 +386,21 @@ Version 1.5.1
    - asyncio: re-execute a prepared SELECT, fix cur.prep()- #151
    - Tests for arrays with prepared statements- #152
 
+Version 1.5.2
+==============
+
+   - Preserve integer and ``Decimal`` parameters that require INT128 instead
+     of silently truncating them to 64 bits. #155
+   - Add DB-API two-phase commit support with ``tpc_*`` methods, including
+     recovery of prepared transactions. #157
+   - Fix asyncio ``Connection.begin()`` so that it starts the transaction and
+     captures the snapshot immediately. #158
+   - Treat ``CHARACTER SET OCTETS`` columns and ``bytes`` parameters as binary
+     data instead of text in the connection character set.
+   - Return OCTETS values as ``bytes``. This is a behavior change for values
+     that previously happened to decode as text.
+   - Fix ``UnicodeDecodeError`` when reading arbitrary OCTETS values and
+     ``Malformed string`` errors on Firebird 6 when sending or receiving
+     binary data. #156
+
 
