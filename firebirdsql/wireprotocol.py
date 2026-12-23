@@ -313,9 +313,18 @@ class WireProtocol(object):
                 if p <= 0x7FFFFFFF and p >= -0x80000000:
                     v = bint_to_bytes(p, 4)
                     blr += bytes([8, 0])    # blr_long
-                else:
+                elif -0x8000000000000000 <= p <= 0x7FFFFFFFFFFFFFFF:
                     v = bint_to_bytes(p, 8)
                     blr += bytes([16, 0])    # blr_int64
+                elif self.accept_version >= PROTOCOL_VERSION16 and -(1 << 127) <= p < (1 << 127):
+                    v = p.to_bytes(16, 'big', signed=True)
+                    blr += bytes([26, 0])    # blr_int128
+                else:
+                    # does not fit: send it as text and let the server convert or refuse it
+                    v = str(p).encode('ascii')
+                    nbytes = len(v)
+                    v += bytes([0]) * ((4-nbytes) & 3)
+                    blr += bytes([14, nbytes & 255, nbytes >> 8])
             elif t == float and p == float("inf"):
                 v = b'\x7f\x80\x00\x00'
                 blr += bytes([10])
@@ -329,10 +338,19 @@ class WireProtocol(object):
                     v += digits[i] * (10 ** (ln - i - 1))
                 if sign:
                     v *= -1
-                v = bint_to_bytes(v, 8)
-                if exponent < 0:
-                    exponent += 256
-                blr += bytes([16, exponent])
+                if not isinstance(exponent, int) or not -128 <= exponent <= 127 or not -(1 << 127) <= v < (1 << 127) or (
+                        not -0x8000000000000000 <= v <= 0x7FFFFFFFFFFFFFFF and self.accept_version < PROTOCOL_VERSION16):
+                    # NaN, Infinity, or too large for a scaled integer: send it as text and let the server convert it
+                    v = str(p).encode('ascii')
+                    nbytes = len(v)
+                    v += bytes([0]) * ((4-nbytes) & 3)
+                    blr += bytes([14, nbytes & 255, nbytes >> 8])
+                elif -0x8000000000000000 <= v <= 0x7FFFFFFFFFFFFFFF:
+                    v = bint_to_bytes(v, 8)
+                    blr += bytes([16, exponent & 255])      # blr_int64, scale
+                else:
+                    v = v.to_bytes(16, 'big', signed=True)
+                    blr += bytes([26, exponent & 255])      # blr_int128, scale
             elif t == datetime.date:
                 v = convert_date(p)
                 blr += bytes([12])
