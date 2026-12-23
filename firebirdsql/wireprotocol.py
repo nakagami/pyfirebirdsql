@@ -279,8 +279,11 @@ class WireProtocol(object):
                 null_indicator >>= 8
             values = bytes(null_indicator_bytes)
         for i, p in enumerate(params):
+            is_binary = isinstance(p, (bytes, bytearray, memoryview))
             if isinstance(p, str):
                 p = self.str_to_bytes(p)
+            elif is_binary and not isinstance(p, bytes):
+                p = bytes(p)
             t = type(p)
             if self._is_array_param_null(p):
                 v = bytes([])
@@ -308,7 +311,12 @@ class WireProtocol(object):
                     nbytes = len(v)
                     pad_length = ((4-nbytes) & 3)
                     v += bytes([0]) * pad_length
-                    blr += bytes([14, nbytes & 255, nbytes >> 8])
+                    if is_binary:
+                        # blr_text2 with character set OCTETS: binary data is not text in the
+                        # connection character set, and Firebird 6 rejects it as "Malformed string"
+                        blr += bytes([15, 1, 0, nbytes & 255, nbytes >> 8])
+                    else:
+                        blr += bytes([14, nbytes & 255, nbytes >> 8])
             elif t == int:
                 if p <= 0x7FFFFFFF and p >= -0x80000000:
                     v = bint_to_bytes(p, 4)

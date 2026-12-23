@@ -154,6 +154,9 @@ class XSQLVAR:
         return get_tzinfo_by_id(bytes_to_bint(raw_value, u=True))
 
     def value(self, raw_value):
+        if self.sqltype in (SQL_TYPE_TEXT, SQL_TYPE_VARYING) and self.sqlsubtype is not None and (self.sqlsubtype & 0xff) == 1:
+            # character set OCTETS is binary data: do not decode it
+            return bytes(raw_value)
         if self.sqltype == SQL_TYPE_TEXT:
             return self.bytes_to_str(raw_value).rstrip()
         elif self.sqltype == SQL_TYPE_VARYING:
@@ -232,7 +235,14 @@ def calc_blr(xsqlda):
     blr = [5, 2, 4, 0, ln & 255, ln >> 8]
     for x in xsqlda:
         sqltype = x.sqltype
-        if sqltype == SQL_TYPE_VARYING:
+        is_octets = sqltype in (SQL_TYPE_VARYING, SQL_TYPE_TEXT) and x.sqlsubtype is not None and (x.sqlsubtype & 0xff) == 1
+        if is_octets and sqltype == SQL_TYPE_VARYING:
+            # blr_varying2 / blr_text2 with character set OCTETS: without it the server takes the
+            # column for text in the connection character set (Firebird 6: "Malformed string")
+            blr += [38, 1, 0, x.sqllen & 255, x.sqllen >> 8]
+        elif is_octets:
+            blr += [15, 1, 0, x.sqllen & 255, x.sqllen >> 8]
+        elif sqltype == SQL_TYPE_VARYING:
             blr += [37, x.sqllen & 255, x.sqllen >> 8]
         elif sqltype == SQL_TYPE_TEXT:
             blr += [14, x.sqllen & 255, x.sqllen >> 8]
