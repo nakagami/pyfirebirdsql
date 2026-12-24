@@ -148,7 +148,7 @@ ARRAY = DBAPITypeObject(
 ROWID = DBAPITypeObject()
 
 
-__version__ = '1.5.1'
+__version__ = '1.5.2'
 apilevel = '2.0'
 threadsafety = 1
 paramstyle = 'qmark'
