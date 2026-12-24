@@ -27,7 +27,8 @@ Python Database API Specification v2.0
 +++++++++++++++++++++++++++++++++++++++++
 
 https://peps.python.org/pep-0249/
-::
+
+.. code-block:: python
 
    import firebirdsql
    conn = firebirdsql.connect(
@@ -47,7 +48,7 @@ https://peps.python.org/pep-0249/
 asyncio
 ++++++++++++++++++++++++++++++++++++++
 
-::
+.. code-block:: python
 
    import asyncio
    import firebirdsql
@@ -66,7 +67,9 @@ asyncio
    asyncio.run(conn_example())
 
 Use pool
-::
++++++++++
+
+.. code-block:: python
 
    import asyncio
    import firebirdsql
@@ -77,7 +80,7 @@ Use pool
            database='/foo/bar.fdb',
            port=3050,
            user='alice',
-           password='secret'
+           password='secret',
            loop=loop,
        )
        async with pool.acquire() as conn:
