@@ -239,6 +239,7 @@ class Cursor(object):
             conn._cursors[self._transaction] = weakref.WeakSet()
         conn._cursors[self._transaction].add(self)
         self.stmt: Statement | None = None
+        self._stmt_sql: str | None = None
         self.arraysize: int = 1
         self.rowcount: int = -1
         self._pending_rowcount: int | None = None
@@ -277,13 +278,16 @@ class Cursor(object):
         if isinstance(query, PreparedStatement):
             stmt = query.stmt
         else:
-            if self.stmt:
+            if self.stmt and self._stmt_sql != query:
                 self.stmt.drop()
                 self.stmt = None
+                self._stmt_sql = None
             if self.stmt is None:
                 self.stmt = Statement(self.transaction)
             stmt = self.stmt
-            stmt.prepare(query)
+            if self._stmt_sql != query:
+                stmt.prepare(query)
+                self._stmt_sql = query
         return stmt
 
     def prep(self, query: str, explain_plan: bool = False) -> PreparedStatement:
@@ -333,11 +337,12 @@ class Cursor(object):
                 input_xsqlda=stmt.bind_xsqlda,
                 timeout=timeout)
             readers = []
+            requests = bytearray()
             if is_select and stmt._is_open:     # executed before: close its cursor first
-                connection._op_free_statement(stmt.handle, DSQL_close)
+                requests.extend(connection._op_free_statement_buffer(stmt.handle, DSQL_close))
                 readers.append(connection._op_response_unless_closed)
                 stmt._is_open = False
-            connection.sock.send(execute_buf)
+            requests.extend(execute_buf)
 
             def read_execute():
                 r = connection._op_response()
@@ -349,10 +354,13 @@ class Cursor(object):
             readers.append(read_execute)
             if is_select:
                 fetch_count = max(self.arraysize, DEFAULT_FETCH_COUNT)
-                connection._op_fetch(stmt.handle, calc_blr(stmt.xsqlda), fetch_count)
+                requests.extend(connection._op_fetch_buffer(
+                    stmt.handle, calc_blr(stmt.xsqlda), fetch_count))
                 readers.append(lambda: connection._op_fetch_response(stmt.handle, stmt.xsqlda))
-            connection._op_info_sql(stmt.handle, bytes([isc_info_sql_records]))
+            requests.extend(connection._op_info_sql_buffer(
+                stmt.handle, bytes([isc_info_sql_records])))
             readers.append(connection._op_response)
+            connection.sock.send(requests)
             replies = connection._read_responses(readers)
             if is_select:
                 (rows, more_data) = replies[-2]
@@ -666,6 +674,7 @@ class Cursor(object):
             return
         self.stmt.drop()
         self.stmt = None
+        self._stmt_sql = None
 
     def __del__(self) -> None:
         # No network I/O here: the garbage collector can run this while the
@@ -679,6 +688,7 @@ class Cursor(object):
                     if connection and connection.sock is not None:
                         connection._deferred_drops.append(self.stmt)
                         self.stmt = None
+                        self._stmt_sql = None
         except Exception:
             pass
 
@@ -979,22 +989,23 @@ class ConnectionResponseMixin:
         n = nbytes
         if word_alignment and (n % 4):
             n += 4 - nbytes % 4  # 4 bytes word alignment
-        r = bytearray()
-        if hasattr(self, '_recv_buf') and self._recv_buf:
-            take = min(n, len(self._recv_buf))
-            r.extend(self._recv_buf[:take])
-            del self._recv_buf[:take]
-            n -= take
-        while n:
+        if not hasattr(self, '_recv_buf'):
+            self._recv_buf = bytearray()
+        buf = self._recv_buf
+        while len(buf) < n:
             self._wait_readable()
-            b = self.sock.recv(n)
+            read_size = (n - len(buf)
+                         if self.sock._decompressor is not None
+                         else max(65536, n - len(buf)))
+            b = self.sock.recv(read_size)
             if not b:
                 break
-            r.extend(b)
-            n -= len(b)
-        if len(r) < nbytes:
+            buf.extend(b)
+        if len(buf) < nbytes:
             raise OperationalError('Can not recv() packets')
-        return bytes(r[:nbytes])
+        result = bytes(buf[:nbytes])
+        del buf[:n]
+        return result
 
     def _parse_status_vector(self):
         sql_code = 0

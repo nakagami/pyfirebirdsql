@@ -728,11 +728,14 @@ class WireProtocol(object):
 
     @wire_operation
     def _op_free_statement(self, stmt_handle, mode):
+        self.sock.send(self._op_free_statement_buffer(stmt_handle, mode))
+
+    def _op_free_statement_buffer(self, stmt_handle, mode):
         p = Packer()
         p.pack_int(self.op_free_statement)
         p.pack_int(stmt_handle)
         p.pack_int(mode)
-        self.sock.send(p.get_buffer())
+        return p.get_buffer()
 
     @wire_operation
     def _op_prepare_statement(self, stmt_handle, trans_handle, query, option_items=None):
@@ -751,13 +754,16 @@ class WireProtocol(object):
 
     @wire_operation
     def _op_info_sql(self, stmt_handle, vars):
+        self.sock.send(self._op_info_sql_buffer(stmt_handle, vars))
+
+    def _op_info_sql_buffer(self, stmt_handle, vars):
         p = Packer()
         p.pack_int(self.op_info_sql)
         p.pack_int(stmt_handle)
         p.pack_int(0)
         p.pack_bytes(vars)
         p.pack_int(self.buffer_length)
-        self.sock.send(p.get_buffer())
+        return p.get_buffer()
 
     @wire_operation
     def _op_execute(self, stmt_handle, trans_handle, params, input_xsqlda=None, timeout=None, blob_ids=None):
@@ -871,13 +877,16 @@ class WireProtocol(object):
 
     @wire_operation
     def _op_fetch(self, stmt_handle, blr, fetch_count):
+        self.sock.send(self._op_fetch_buffer(stmt_handle, blr, fetch_count))
+
+    def _op_fetch_buffer(self, stmt_handle, blr, fetch_count):
         p = Packer()
         p.pack_int(self.op_fetch)
         p.pack_int(stmt_handle)
         p.pack_bytes(blr)
         p.pack_int(0)
         p.pack_int(fetch_count)
-        self.sock.send(p.get_buffer())
+        return p.get_buffer()
 
     @wire_operation
     def _op_detach(self):

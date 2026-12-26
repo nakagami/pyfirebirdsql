@@ -39,6 +39,26 @@ class TestExecute(TestBase):
         self.assertEqual(cur.fetchall(), [(1,), (2,), (3,)])
         cur.close()
 
+    def test_reuses_cursor_statement_for_same_sql(self):
+        cur = self.connection.cursor()
+        query = "SELECT name FROM exec_t WHERE id = ?"
+        cur.execute(query, (1,))
+        self.assertEqual(cur.fetchone(), ('a',))
+        stmt = cur.stmt
+
+        cur.execute(query, (2,))
+        self.assertEqual(cur.fetchone(), ('b',))
+        self.assertIs(cur.stmt, stmt)
+
+        self.connection.commit()
+        cur.execute(query, (3,))
+        self.assertEqual(cur.fetchone(), ('c',))
+        self.assertIs(cur.stmt, stmt)
+
+        cur.execute("SELECT name FROM exec_t WHERE id = 3")
+        self.assertIsNot(cur.stmt, stmt)
+        cur.close()
+
     def test_prepared_rowcount(self):
         cur = self.connection.cursor()
         cur.execute("SELECT id FROM exec_t")    # the cursor's own statement differs
