@@ -22,6 +22,19 @@ class TestUtils(unittest.TestCase):
             (b'ChaCha64', b'nonce123', 2),
         )
 
+    def test_parse_wire_crypt_shared_key_fallback(self):
+        data = (
+            b'\x00\x09Symmetric'
+            b'\x01\x04Arc4'
+        )
+        plugin, nonce, version = utils.parse_wire_crypt(data)
+        self.assertEqual((plugin, nonce, version), (b'Arc4', None, 1))
+        session_key = bytes(range(16))
+        self.assertEqual(
+            utils.derive_wire_crypt_keys(session_key, dual=version >= 2),
+            (session_key, session_key),
+        )
+
     def test_derive_wire_crypt_keys(self):
         session_key = bytes(range(16))
         read_key, write_key = utils.derive_wire_crypt_keys(
