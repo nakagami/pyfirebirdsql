@@ -26,6 +26,7 @@
 # Python DB-API 2.0 module for Firebird.
 ##############################################################################
 import binascii
+import hashlib
 import struct
 from urllib.parse import urlparse
 from collections.abc import Iterator, Mapping, Sequence
@@ -163,9 +164,10 @@ def parse_dsn(
     return host, port, database, user, password
 
 
-def guess_wire_crypt(b: bytes) -> tuple[bytes | None, bytes | None]:
+def parse_wire_crypt(b: bytes) -> tuple[bytes | None, bytes | None, int]:
     available_plugins = []
     plugin_nonce = []
+    wirecrypt_version = 1
     i = 0
     while i < len(b):
         t = b[i]
@@ -180,18 +182,36 @@ def guess_wire_crypt(b: bytes) -> tuple[bytes | None, bytes | None]:
             available_plugins = v.split()
         elif t == 3:
             plugin_nonce.append(v)
+        elif t == 4:
+            wirecrypt_version = bytes_to_int(v)
 
     if b'ChaCha64' in available_plugins:
         for s in plugin_nonce:
             if s[:9] == b"ChaCha64\x00":
-                return (b'ChaCha64', s[9:])
+                return b'ChaCha64', s[9:], wirecrypt_version
     if b'ChaCha' in available_plugins:
         for s in plugin_nonce:
             if s[:7] == b"ChaCha\x00":
-                return (b'ChaCha', s[7:7 + 12])
+                return b'ChaCha', s[7:7 + 12], wirecrypt_version
     elif b'Arc4' in available_plugins:
-        return (b'Arc4', None)
-    return None, None
+        return b'Arc4', None, wirecrypt_version
+    return None, None, wirecrypt_version
+
+
+def guess_wire_crypt(b: bytes) -> tuple[bytes | None, bytes | None]:
+    plugin, nonce, _ = parse_wire_crypt(b)
+    return plugin, nonce
+
+
+def derive_wire_crypt_keys(
+    session_key: bytes,
+    dual: bool,
+) -> tuple[bytes, bytes]:
+    if not dual:
+        return session_key, session_key
+    read_key = hashlib.sha256(b'ClientDirection' + session_key).digest()
+    write_key = hashlib.sha256(b'ServerDirection' + session_key).digest()
+    return read_key, write_key
 
 
 class RowMapping(Mapping):

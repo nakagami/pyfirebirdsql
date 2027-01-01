@@ -888,21 +888,25 @@ class AsyncConnectionResponseMixin(ConnectionResponseMixin):
                     b''
                 )
                 (h, oid, buf) = await self._async_op_response()
-                enc_plugin, nonce = guess_wire_crypt(buf)
+                enc_plugin, nonce, wirecrypt_version = parse_wire_crypt(buf)
+                self.wire_crypt_version = min(wirecrypt_version, 2)
             else:
                 enc_plugin = nonce = None
 
             if enc_plugin and self.wire_crypt and session_key:
                 self._op_crypt(enc_plugin)
+                read_key, write_key = derive_wire_crypt_keys(
+                    session_key, self.wire_crypt_version >= 2)
                 if enc_plugin in (b'ChaCha64', b'ChaCha'):
-                    k = hashlib.sha256(session_key).digest()
                     self.sock.set_translator(
-                        ChaCha20.new(key=k, nonce=nonce),
-                        ChaCha20.new(key=k, nonce=nonce),
+                        ChaCha20.new(
+                            key=hashlib.sha256(read_key).digest(), nonce=nonce),
+                        ChaCha20.new(
+                            key=hashlib.sha256(write_key).digest(), nonce=nonce),
                     )
                 elif enc_plugin == b'Arc4':
                     self.sock.set_translator(
-                        ARC4.new(key=session_key), ARC4.new(key=session_key))
+                        ARC4.new(key=read_key), ARC4.new(key=write_key))
                 else:
                     raise OperationalError(
                         'Unknown wirecrypt plugin %s' % (enc_plugin.encode("utf-8"))

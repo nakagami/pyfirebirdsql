@@ -21,14 +21,19 @@ jobs:
         include:
           - firebird-version: '2.5-sc'
             firebird-image: 'jacobalberty/firebird:2.5-sc'
+            expect-dual-wire-crypt: '0'
           - firebird-version: '2.5-ss'
             firebird-image: 'jacobalberty/firebird:2.5-ss'
+            expect-dual-wire-crypt: '0'
           - firebird-version: '3'
             firebird-image: 'firebirdsql/firebird:3'
+            expect-dual-wire-crypt: '1'
           - firebird-version: '4'
             firebird-image: 'firebirdsql/firebird:4'
+            expect-dual-wire-crypt: '1'
           - firebird-version: '5'
             firebird-image: 'firebirdsql/firebird:5'
+            expect-dual-wire-crypt: '1'
 
     services:
       firebird:
@@ -68,5 +73,6 @@ jobs:
       env:
         ISC_USER: SYSDBA
         ISC_PASSWORD: masterkey
+        EXPECT_DUAL_WIRE_CRYPT: ${{ matrix.expect-dual-wire-crypt }}
       run: |
         pytest

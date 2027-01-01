@@ -10,6 +10,37 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(b, b'712C5F8A2DB82464C4D640AE971025AA50AB64906D4F044F822E8AF8A58ADABBDBE1EFABA00BCCD4CDAA8A955BC43C3600BEAB9EBB9BD41ACC56E37F1A48F17293F24E876B53EEA6A60712D3F943769056B63202416827B400E162A8C0938D482274307585E0BC1D9DD52EFA7330B28E41B7CFCEFD9E8523FD11440EE5DE93A8')
         self.assertEqual(utils.bytes_to_hex(b), s)
 
+    def test_parse_wire_crypt_dual_key_version(self):
+        data = (
+            b'\x00\x09Symmetric'
+            b'\x01\x08ChaCha64'
+            b'\x03\x11ChaCha64\x00nonce123'
+            b'\x04\x04\x02\x00\x00\x00'
+        )
+        self.assertEqual(
+            utils.parse_wire_crypt(data),
+            (b'ChaCha64', b'nonce123', 2),
+        )
+
+    def test_derive_wire_crypt_keys(self):
+        session_key = bytes(range(16))
+        read_key, write_key = utils.derive_wire_crypt_keys(
+            session_key, dual=True)
+        self.assertEqual(
+            read_key.hex(),
+            'a8a3a36e6502d6298e9f10873dff0145'
+            '1f55c07f50f964d5b81c2dde4909d1bf',
+        )
+        self.assertEqual(
+            write_key.hex(),
+            '436507c240a7d4bc9cc2108bbd1d5ab2'
+            'e1e915405e182abab8aa2629f964e296',
+        )
+        self.assertEqual(
+            utils.derive_wire_crypt_keys(session_key, dual=False),
+            (session_key, session_key),
+        )
+
     def test_dsn(self):
         self.assertEqual(utils.parse_dsn("user:password@localhost:3000/dbname"), ("localhost", 3000, "dbname", "user", "password"))
         self.assertEqual(utils.parse_dsn("user:password@localhost/dbname"), ("localhost", 3050, "dbname", "user", "password"))

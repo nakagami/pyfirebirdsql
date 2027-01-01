@@ -438,6 +438,9 @@ class WireProtocol(object):
         r += pack_cnct_param(CNCT_plugin_list, self.plugin_list)
         r += pack_cnct_param(CNCT_specific_data, specific_data)
         r += pack_cnct_param(CNCT_client_crypt, client_crypt)
+        if wire_crypt:
+            r += pack_cnct_param(
+                CNCT_wirecrypt_version, int_to_bytes(2, 4))
 
         r += pack_cnct_param(CNCT_user, self.str_to_bytes(user))
         r += pack_cnct_param(CNCT_host, self.str_to_bytes(hostname))

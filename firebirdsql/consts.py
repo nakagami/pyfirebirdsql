@@ -586,6 +586,7 @@ CNCT_plugin_name = 8
 CNCT_login = 9
 CNCT_plugin_list = 10
 CNCT_client_crypt = 11
+CNCT_wirecrypt_version = 12
 
 DSQL_close = 1
 DSQL_drop = 2
