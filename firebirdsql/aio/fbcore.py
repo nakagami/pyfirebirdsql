@@ -286,11 +286,7 @@ class AsyncCursor(Cursor):
             if self._fetch_records is not None and hasattr(self._fetch_records, 'aclose'):
                 await self._fetch_records.aclose()
 
-            # Send the requests together and read the replies afterwards: one
-            # round trip instead of three (SELECT) or two (other statements).
             is_select = stmt.stmt_type == isc_info_sql_stmt_select
-            # Build the execute packet before queuing any request: large
-            # bytes/text parameters are already uploaded above.
             execute_buf = connection._op_execute_buffer(
                 stmt.handle, self.transaction.trans_handle, cooked_params,
                 timeout=timeout, blob_ids=blob_ids)
@@ -666,26 +662,25 @@ class AsyncConnectionResponseMixin(ConnectionResponseMixin):
         n = nbytes
         if word_alignment and (n % 4):
             n += 4 - nbytes % 4  # 4 bytes word alignment
-        if not hasattr(self, '_recv_buf'):
-            self._recv_buf = bytearray()
-        buf = self._recv_buf
-        while len(buf) < n:
-            read_size = (n - len(buf)
-                         if self.sock._decompressor is not None
-                         else max(65536, n - len(buf)))
+        r = bytearray()
+        if hasattr(self, '_recv_buf') and self._recv_buf:
+            take = min(n, len(self._recv_buf))
+            r.extend(self._recv_buf[:take])
+            del self._recv_buf[:take]
+            n -= take
+        while n:
             if self.timeout is not None:
                 b = await asyncio.wait_for(
-                    self.sock.async_recv(read_size), timeout=self.timeout)
+                    self.sock.async_recv(n), timeout=self.timeout)
             else:
-                b = await self.sock.async_recv(read_size)
+                b = await self.sock.async_recv(n)
             if not b:
                 break
-            buf.extend(b)
-        if len(buf) < nbytes:
+            r.extend(b)
+            n -= len(b)
+        if len(r) < nbytes:
             raise OperationalError('Can not recv() packets')
-        result = bytes(buf[:nbytes])
-        del buf[:n]
-        return result
+        return bytes(r[:nbytes])
 
     async def _async_parse_status_vector(self):
         sql_code = 0

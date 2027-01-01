@@ -409,7 +409,5 @@ Version 1.5.3
    - Reuse the cursor's prepared statement when executing the same SQL again.
    - Combine cursor close, execute, fetch, and row-count wire requests into a
      single send operation.
-   - Buffer protocol response reads to reduce socket read and wait operations
-     in synchronous and asynchronous connections.
 
 

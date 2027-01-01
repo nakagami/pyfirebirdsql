@@ -989,23 +989,22 @@ class ConnectionResponseMixin:
         n = nbytes
         if word_alignment and (n % 4):
             n += 4 - nbytes % 4  # 4 bytes word alignment
-        if not hasattr(self, '_recv_buf'):
-            self._recv_buf = bytearray()
-        buf = self._recv_buf
-        while len(buf) < n:
+        r = bytearray()
+        if hasattr(self, '_recv_buf') and self._recv_buf:
+            take = min(n, len(self._recv_buf))
+            r.extend(self._recv_buf[:take])
+            del self._recv_buf[:take]
+            n -= take
+        while n:
             self._wait_readable()
-            read_size = (n - len(buf)
-                         if self.sock._decompressor is not None
-                         else max(65536, n - len(buf)))
-            b = self.sock.recv(read_size)
+            b = self.sock.recv(n)
             if not b:
                 break
-            buf.extend(b)
-        if len(buf) < nbytes:
+            r.extend(b)
+            n -= len(b)
+        if len(r) < nbytes:
             raise OperationalError('Can not recv() packets')
-        result = bytes(buf[:nbytes])
-        del buf[:n]
-        return result
+        return bytes(r[:nbytes])
 
     def _parse_status_vector(self):
         sql_code = 0
