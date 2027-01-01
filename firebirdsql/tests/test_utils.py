@@ -22,6 +22,34 @@ class TestUtils(unittest.TestCase):
             (b'ChaCha64', b'nonce123', 2),
         )
 
+    def test_parse_wire_crypt_legacy_dual_key_flag(self):
+        data = (
+            b'\x00\x09Symmetric'
+            b'\x01\x04Arc4'
+            b'\x04\x04\x01\x00\x00\x00'
+        )
+        plugin, nonce, version = utils.parse_wire_crypt(data)
+        self.assertEqual((plugin, nonce, version), (b'Arc4', None, 2))
+        session_key = bytes(range(16))
+        read_key, write_key = utils.derive_wire_crypt_keys(
+            session_key, dual=version >= 2)
+        self.assertNotEqual(read_key, session_key)
+        self.assertNotEqual(write_key, session_key)
+        self.assertNotEqual(read_key, write_key)
+
+    def test_parse_wire_crypt_shared_key_fallback(self):
+        data = (
+            b'\x00\x09Symmetric'
+            b'\x01\x04Arc4'
+        )
+        plugin, nonce, version = utils.parse_wire_crypt(data)
+        self.assertEqual((plugin, nonce, version), (b'Arc4', None, 1))
+        session_key = bytes(range(16))
+        self.assertEqual(
+            utils.derive_wire_crypt_keys(session_key, dual=version >= 2),
+            (session_key, session_key),
+        )
+
     def test_derive_wire_crypt_keys(self):
         session_key = bytes(range(16))
         read_key, write_key = utils.derive_wire_crypt_keys(

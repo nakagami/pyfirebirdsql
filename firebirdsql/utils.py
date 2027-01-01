@@ -183,7 +183,10 @@ def parse_wire_crypt(b: bytes) -> tuple[bytes | None, bytes | None, int]:
         elif t == 3:
             plugin_nonce.append(v)
         elif t == 4:
-            wirecrypt_version = bytes_to_int(v)
+            version = bytes_to_int(v)
+            # Before versioned negotiation, tag 4 was a boolean indicating
+            # support for direction-specific keys.
+            wirecrypt_version = 2 if version == 1 else version
 
     if b'ChaCha64' in available_plugins:
         for s in plugin_nonce:
