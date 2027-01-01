@@ -1,5 +1,6 @@
 import unittest
 import hashlib
+import os
 from firebirdsql import srp
 from firebirdsql.tests.base import *    # noqa
 
@@ -49,6 +50,10 @@ class TestAuth(TestBase):
                 page_size=self.page_size)
         if self.server_version[0] >= 3:
             self.assertEqual(self.connection.accept_plugin_name, b'Srp')
+            self.assertIsNotNone(self.connection.sock.read_translator)
+            self.assertIsNotNone(self.connection.sock.write_translator)
+            if os.environ.get("EXPECT_DUAL_WIRE_CRYPT") == "1":
+                self.assertEqual(self.connection.wire_crypt_version, 2)
         self.connection.close()
 
     def test_srp_no_wirecrypt(self):
