@@ -1263,6 +1263,7 @@ class AsyncConnection(ConnectionBase, AsyncConnectionResponseMixin):
         self._autocommit = False
         self._transaction = None
         self._cursors = {}
+        self.wire_crypt_version = 0
 
         self.sock = AsyncSocketStream(self.hostname, self.port, self.loop, self.timeout, self.cloexec)
 

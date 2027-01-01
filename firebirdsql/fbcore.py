@@ -1742,6 +1742,7 @@ class ConnectionBase(WireProtocol):
         self._transaction = None
         self._cursors = {}
         self._deferred_drops = []      # statements of cursors freed by the garbage collector
+        self.wire_crypt_version = 0
 
         self.sock = SocketStream(self.hostname, self.port, self.timeout, self.cloexec)
 
